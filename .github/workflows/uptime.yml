@@ -1,0 +1,111 @@
+name: Public availability
+on:
+  schedule:
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+permissions:
+  actions: read
+concurrency:
+  group: availability
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public pages
+        id: check
+        shell: python
+        env:
+          BOT: ${{ secrets.ATM_MONITOR_BOT }}
+          CHAT: ${{ secrets.ATM_MONITOR_CHAT }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import concurrent.futures
+          import json
+          import os
+          import time
+          import urllib.parse
+          import urllib.request
+
+          pages = [
+              ("Главная", "https://timeartmarket.ru/", [b'id="siteNav"', b'id="heroH"']),
+              ("Каталог и карта", "https://timeartmarket.ru/fandom/", [b'id="q"', b'var DATA =']),
+          ]
+
+          def check(page):
+              label, url, markers = page
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "TimeArtAvailability/1.0"})
+                  with urllib.request.urlopen(req, timeout=12) as res:
+                      body = res.read(8 * 1024 * 1024)
+                      if (res.status == 200 and urllib.parse.urlsplit(res.url).hostname == "timeartmarket.ru"
+                              and all(m in body for m in markers) and b"</html>" in body.lower()):
+                          return None
+              except Exception:
+                  pass
+              return label
+
+          def inspect(items):
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                  return [v for v in pool.map(check, items) if v]
+
+          failed = inspect(pages)
+          if failed:
+              time.sleep(20)
+              failed = inspect([page for page in pages if page[0] in failed])
+          down = bool(failed)
+          print("Failed twice: " + ", ".join(failed) if down else "Both public pages OK")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("down=" + str(down).lower(), file=out)
+
+          token, chat = os.getenv("BOT"), os.getenv("CHAT")
+          if not token or not chat:
+              print("Telegram not connected")
+              if down:
+                  raise SystemExit("Failed availability check")
+              raise SystemExit(0)
+
+          def github(path):
+              req = urllib.request.Request("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
+                                           headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(req, timeout=10) as res:
+                  return json.load(res)
+
+          # A successful run only gets a state marker after notifications were accepted.
+          runs = github("/actions/workflows/uptime.yml/runs?branch=main&status=success&per_page=5")["workflow_runs"]
+          previous = None
+          for run in runs:
+              if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
+                  continue
+              jobs = github("/actions/runs/" + str(run["id"]) + "/jobs")["jobs"]
+              names = {step["name"] for job in jobs for step in job["steps"] if step["conclusion"] == "success"}
+              if "Telegram ready" in names:
+                  previous = "Site down" in names
+                  break
+
+          def notify(text):
+              payload = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
+              try:
+                  with urllib.request.urlopen("https://api.telegram.org/bot" + token + "/sendMessage", data=payload, timeout=10) as res:
+                      ok = json.load(res).get("ok")
+              except Exception:
+                  ok = False
+              if not ok:
+                  raise SystemExit("Telegram delivery failed. Check bot configuration.")
+
+          if down and not previous:
+              notify("⚠️ timeartmarket.ru — дважды не прошла проверка из GitHub. Проверьте со своей сети. Страницы: " + ", ".join(failed))
+          elif not down and previous:
+              notify("✅ timeartmarket.ru — главная и каталог снова доступны.")
+          elif previous is None or os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              notify("✅ Мониторинг timeartmarket.ru подключён. Главная и каталог доступны." if not down else "⚠️ Проверка timeartmarket.ru не прошла.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("connected=true", file=out)
+      - name: Site down
+        if: steps.check.outputs.down == 'true'
+        run: echo "Two checks failed"
+      - name: Telegram ready
+        if: steps.check.outputs.connected == 'true'
+        run: echo "Telegram enabled"
