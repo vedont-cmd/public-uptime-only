@@ -1,7 +1,7 @@
 name: Public availability
 on:
   schedule:
-    - cron: '2-59/5 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 permissions:
   actions: read
@@ -27,6 +27,7 @@ jobs:
           import os
           import time
           import urllib.parse
+          import urllib.error
           import urllib.request
 
           pages = [
@@ -36,6 +37,7 @@ jobs:
 
           def check(page):
               label, url, markers = page
+              reason = "не удалось установить соединение"
               try:
                   req = urllib.request.Request(url, headers={"User-Agent": "TimeArtAvailability/1.0"})
                   with urllib.request.urlopen(req, timeout=12) as res:
@@ -43,47 +45,111 @@ jobs:
                       if (res.status == 200 and urllib.parse.urlsplit(res.url).hostname == "timeartmarket.ru"
                               and all(m in body for m in markers) and b"</html>" in body.lower()):
                           return None
+                      reason = "неполный ответ"
+              except urllib.error.HTTPError as error:
+                  reason = "HTTP " + str(error.code)
               except Exception:
                   pass
-              return label
+              return label + " — " + reason
 
           def inspect(items):
               with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                   return [v for v in pool.map(check, items) if v]
 
-          failed = inspect(pages)
-          if failed:
-              time.sleep(20)
-              failed = inspect([page for page in pages if page[0] in failed])
-          down = bool(failed)
-          print("Failed twice: " + ", ".join(failed) if down else "Both public pages OK")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print("down=" + str(down).lower(), file=out)
+          from datetime import datetime, timezone, timedelta
+          MSK = timezone(timedelta(hours=3))
+          MONTHS = "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь".split()
+          PREFIX = "Uptime v2 "
+          FIELDS = "first last since total bad incidents outage gap".split()
 
-          token, chat = os.getenv("BOT"), os.getenv("CHAT")
-          if not token or not chat:
-              print("Telegram not connected")
-              if down:
-                  raise SystemExit("Failed availability check")
-              raise SystemExit(0)
+          def stamp(t):
+              return datetime.fromtimestamp(t, MSK).strftime("%d.%m.%Y %H:%M")
+
+          def duration(seconds):
+              if seconds == 0:
+                  return "0 мин"
+              if seconds < 60:
+                  return "меньше минуты"
+              hours, minutes = divmod((seconds + 30) // 60, 60)
+              return (f"{hours} ч " if hours else "") + f"{minutes} мин"
+
+          def fresh(t, since=0):
+              return dict.fromkeys(FIELDS, 0) | {"first": t, "last": t, "since": since}
+
+          def pack(state):
+              return PREFIX + " ".join(str(state[k]) for k in FIELDS)
+
+          def unpack(text):
+              values = list(map(int, text.removeprefix(PREFIX).split()))
+              if len(values) != len(FIELDS):
+                  raise ValueError("Invalid history")
+              return dict(zip(FIELDS, values))
+
+          def next_month(t):
+              d = datetime.fromtimestamp(t, MSK)
+              return int(datetime(d.year + int(d.month == 12), d.month % 12 + 1, 1, tzinfo=MSK).timestamp())
+
+          def account(s, until, cutoff):
+              delta = max(0, until - s["last"])
+              # Flag long intervals separately. Availability uses samples only, not interpolated time.
+              measured = min(delta, max(0, cutoff - s["last"]))
+              if s["since"]:
+                  s["outage"] += delta
+              s["gap"] += delta - measured
+              s["last"] = until
+
+          def report(s):
+              d = datetime.fromtimestamp(s["first"], MSK)
+              partial = " (неполный месяц)" if d.day != 1 or d.hour or d.minute or d.second else ""
+              good = s["total"] - s["bad"]
+              score = f"{100 * good / s['total']:.3f}".replace(".", ",") + "%" if s["total"] else "нет данных"
+              lines = [f"📊 timeartmarket.ru · {MONTHS[d.month-1]} {d.year}{partial}",
+                       f"Доступность по проверкам: {score}",
+                       f"Успешных проверок: {good} из {s['total']}",
+                       f"Началось сбоев: {s['incidents']}",
+                       "Оценка простоя: " + duration(s["outage"]),
+                       "Длительные паузы сверх 10 мин: " + duration(s["gap"])]
+              if partial:
+                  lines.append("Начало учёта: " + stamp(s["first"]) + " МСК")
+              if s["since"]:
+                  lines.append("На конец месяца оставался открытый сбой с " + stamp(s["since"]) + " МСК")
+              if s["gap"]:
+                  lines.append("При задержках запусков оценка длительности менее точна.")
+              return "\n".join(lines)
+
+          def advance(s, t, failed):
+              messages = []
+              if s is None:
+                  s = fresh(t)
+              # Split the same observation at midnight, without resetting the gap allowance.
+              cutoff = s["last"] + 600
+              while t >= next_month(s["last"]):
+                  boundary = next_month(s["last"])
+                  account(s, boundary, cutoff)
+                  messages.append(report(s))
+                  s = fresh(boundary, s["since"])
+              account(s, t, cutoff)
+              s["total"] += 1
+              if failed:
+                  s["bad"] += 1
+                  if not s["since"]:
+                      s["incidents"] += 1
+                      s["since"] = t
+                      messages.append("🔴 timeartmarket.ru · сбой подтверждён повторной проверкой\n" +
+                                      "Первая ошибка: " + stamp(t) + " МСК\n" + "\n".join(failed))
+              elif s["since"]:
+                  messages.append("🟢 timeartmarket.ru · главная и каталог снова доступны\n" +
+                                  "Первая ошибка: " + stamp(s["since"]) + " МСК\n" +
+                                  "Восстановление: " + stamp(t) + " МСК\n" +
+                                  "Примерный простой: " + duration(t - s["since"]))
+                  s["since"] = 0
+              return s, messages
 
           def github(path):
               req = urllib.request.Request("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
                                            headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
               with urllib.request.urlopen(req, timeout=10) as res:
                   return json.load(res)
-
-          # A successful run only gets a state marker after notifications were accepted.
-          runs = github("/actions/workflows/uptime.yml/runs?branch=main&status=success&per_page=5")["workflow_runs"]
-          previous = None
-          for run in runs:
-              if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
-                  continue
-              jobs = github("/actions/runs/" + str(run["id"]) + "/jobs")["jobs"]
-              names = {step["name"] for job in jobs for step in job["steps"] if step["conclusion"] == "success"}
-              if "Telegram ready" in names:
-                  previous = "Site down" in names
-                  break
 
           def notify(text):
               payload = urllib.parse.urlencode({"chat_id": chat, "text": text, "disable_web_page_preview": "true"}).encode()
@@ -95,17 +161,35 @@ jobs:
               if not ok:
                   raise SystemExit("Telegram delivery failed. Check bot configuration.")
 
-          if down and not previous:
-              notify("⚠️ timeartmarket.ru — дважды не прошла проверка из GitHub. Проверьте со своей сети. Страницы: " + ", ".join(failed))
-          elif not down and previous:
-              notify("✅ timeartmarket.ru — главная и каталог снова доступны.")
-          elif previous is None or os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
-              notify("✅ Мониторинг timeartmarket.ru подключён. Главная и каталог доступны." if not down else "⚠️ Проверка timeartmarket.ru не прошла.")
+          def history():
+              runs = github("/actions/workflows/uptime.yml/runs?branch=main&status=success&per_page=10")["workflow_runs"]
+              for run in runs:
+                  if str(run["id"]) == os.environ["GITHUB_RUN_ID"]:
+                      continue
+                  jobs = github("/actions/runs/" + str(run["id"]) + "/jobs")["jobs"]
+                  steps = [step for job in jobs for step in job["steps"] if step["conclusion"] == "success"]
+                  for item in jobs + steps:
+                      if item["name"].startswith(PREFIX):
+                          return unpack(item["name"])
+                  if any(step["name"] == "Telegram ready" for step in steps):
+                      t = int(datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00")).timestamp())
+                      return advance(None, t, ["Ошибка"] if any(step["name"] == "Site down" for step in steps) else [])[0]
+              return None
+
+          token, chat = os.environ["BOT"], os.environ["CHAT"]
+          if not token or not chat:
+              raise SystemExit("Missing Telegram settings")
+          previous = history()
+          now = int(time.time())
+          failed = inspect(pages)
+          if failed:
+              time.sleep(20)
+              failed = inspect([p for p in pages if any(f.startswith(p[0] + " — ") for f in failed)])
+          print("Failed twice: " + ", ".join(failed) if failed else "Both public pages OK")
+          state, messages = advance(previous, now, failed)
+          for message in messages:
+              notify(message)
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print("connected=true", file=out)
-      - name: Site down
-        if: steps.check.outputs.down == 'true'
-        run: echo "Two checks failed"
-      - name: Telegram ready
-        if: steps.check.outputs.connected == 'true'
-        run: echo "Telegram enabled"
+              print("summary=" + pack(state), file=out)
+      - name: ${{ steps.check.outputs.summary }}
+        run: echo "Observation saved"
